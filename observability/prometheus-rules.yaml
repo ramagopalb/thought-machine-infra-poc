@@ -1,0 +1,221 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: banking-platform-rules
+  namespace: observability
+  labels:
+    app: kube-prometheus-stack
+    release: prometheus
+spec:
+  groups:
+    # ─────────────────────────────────────────────
+    # Banking Transaction SLO Rules
+    # ─────────────────────────────────────────────
+    - name: banking.slo
+      interval: 30s
+      rules:
+        - alert: TransactionErrorRateTooHigh
+          expr: |
+            (
+              rate(banking_transaction_errors_total[5m]) /
+              rate(banking_transaction_requests_total[5m])
+            ) > 0.01
+          for: 2m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "Banking transaction error rate exceeds 1% SLO"
+            description: "Error rate is {{ $value | humanizePercentage }} over the last 5m"
+            runbook_url: "https://wiki.internal/runbooks/transaction-error-rate"
+
+        - alert: TransactionLatencyP99TooHigh
+          expr: |
+            histogram_quantile(0.99,
+              rate(banking_transaction_duration_seconds_bucket[5m])
+            ) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Banking transaction P99 latency exceeds 500ms"
+            description: "P99 latency is {{ $value | humanizeDuration }}"
+
+        - alert: SLOBurnRateTooHigh
+          expr: |
+            (
+              (1 - (
+                rate(banking_transaction_success_total[1h]) /
+                rate(banking_transaction_requests_total[1h])
+              )) / (1 - 0.999)
+            ) > 14.4
+          for: 5m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "SLO burn rate exceeds 14.4x (1h window)"
+            description: "Current burn rate: {{ $value }}x the SLO error budget"
+
+    # ─────────────────────────────────────────────
+    # Kubernetes Platform Rules
+    # ─────────────────────────────────────────────
+    - name: banking.kubernetes
+      rules:
+        - alert: PodCrashLoopingBankingCore
+          expr: |
+            rate(kube_pod_container_status_restarts_total{
+              namespace=~"banking-core|banking-payments"
+            }[15m]) * 60 * 15 > 5
+          for: 5m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "Pod {{ $labels.pod }} is crash-looping in {{ $labels.namespace }}"
+            description: "Pod has restarted {{ $value }} times in the last 15 minutes"
+
+        - alert: BankingNamespacePodsPending
+          expr: |
+            kube_pod_status_phase{
+              phase="Pending",
+              namespace=~"banking-core|banking-payments"
+            } > 0
+          for: 10m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Pods stuck in Pending state in {{ $labels.namespace }}"
+
+        - alert: DeploymentReplicasMismatch
+          expr: |
+            kube_deployment_spec_replicas{namespace=~"banking-.*"} !=
+            kube_deployment_status_available_replicas{namespace=~"banking-.*"}
+          for: 5m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Deployment {{ $labels.deployment }} has unavailable replicas"
+
+        - alert: HorizontalPodAutoscalerMaxReached
+          expr: |
+            kube_horizontalpodautoscaler_status_current_replicas{
+              namespace=~"banking-.*"
+            } == kube_horizontalpodautoscaler_spec_max_replicas{
+              namespace=~"banking-.*"
+            }
+          for: 15m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "HPA {{ $labels.horizontalpodautoscaler }} at max replicas"
+
+    # ─────────────────────────────────────────────
+    # Kafka Consumer Lag Rules
+    # ─────────────────────────────────────────────
+    - name: banking.kafka
+      rules:
+        - alert: KafkaConsumerLagTooHigh
+          expr: |
+            kafka_consumer_group_lag{
+              topic=~"banking-transactions|account-events"
+            } > 10000
+          for: 5m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Kafka consumer lag too high for topic {{ $labels.topic }}"
+            description: "Consumer lag is {{ $value }} messages"
+
+        - alert: KafkaConsumerLagCritical
+          expr: |
+            kafka_consumer_group_lag{
+              topic=~"banking-transactions|account-events"
+            } > 100000
+          for: 2m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "CRITICAL Kafka consumer lag for {{ $labels.topic }}"
+            description: "Consumer lag is {{ $value }} messages — immediate action required"
+
+    # ─────────────────────────────────────────────
+    # Cloud SQL / Postgres Rules
+    # ─────────────────────────────────────────────
+    - name: banking.database
+      rules:
+        - alert: PostgresReplicationLagHigh
+          expr: |
+            pg_replication_lag_seconds > 30
+          for: 5m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Postgres replication lag exceeds 30 seconds"
+            description: "Replication lag: {{ $value | humanizeDuration }}"
+
+        - alert: PostgresConnectionsNearLimit
+          expr: |
+            (pg_stat_database_numbackends / pg_settings_max_connections) > 0.8
+          for: 5m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Postgres connections at {{ $value | humanizePercentage }} of limit"
+
+        - alert: PostgresDiskSpaceRunningLow
+          expr: |
+            (
+              node_filesystem_avail_bytes{mountpoint="/var/lib/postgresql"} /
+              node_filesystem_size_bytes{mountpoint="/var/lib/postgresql"}
+            ) < 0.15
+          for: 10m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "Postgres disk space below 15%"
+
+    # ─────────────────────────────────────────────
+    # GKE Node Rules
+    # ─────────────────────────────────────────────
+    - name: banking.nodes
+      rules:
+        - alert: NodeMemoryPressure
+          expr: |
+            kube_node_status_condition{condition="MemoryPressure",status="true"} == 1
+          for: 5m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "Node {{ $labels.node }} has memory pressure"
+
+        - alert: NodeDiskPressure
+          expr: |
+            kube_node_status_condition{condition="DiskPressure",status="true"} == 1
+          for: 5m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "Node {{ $labels.node }} has disk pressure"
+
+        - alert: HighCPUUtilization
+          expr: |
+            100 - (avg by(instance) (irate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+          for: 10m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Node CPU utilization > 85% on {{ $labels.instance }}"
